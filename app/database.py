@@ -21,8 +21,15 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
-from .parser import parse_lines
+from .parser import (
+    MISSING_LINES_EXPAND_LIMIT,
+    MISSING_RANGES_PAGE_DEFAULT,
+    MISSING_RANGES_PAGE_MAX,
+    parse_lines,
+    pending_fingerprint,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -72,6 +79,8 @@ CREATE TABLE IF NOT EXISTS pending_items (
     start_line        INTEGER NOT NULL,
     through_line      INTEGER NOT NULL,
     missing_lines     TEXT NOT NULL,
+    missing_count     INTEGER NOT NULL DEFAULT 0,
+    missing_ranges    TEXT NOT NULL DEFAULT '[]',
     awaiting_terminal INTEGER NOT NULL,
     reason            TEXT NOT NULL,
     frames_json       TEXT NOT NULL,
@@ -104,6 +113,29 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # 轻量迁移：旧库的 pending_items 没有紧凑缺行字段。
+    # 新列对旧行取默认值；若确实补过列（说明是旧库升级），把所有启动
+    # 标记 dirty，让首次 /snapshot 用新解析逻辑紧凑重建待补项，
+    # 避免旧的巨型 missing_lines JSON 继续被读回/序列化。
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(pending_items)").fetchall()
+    }
+    schema_upgraded = False
+    if "missing_count" not in columns:
+        conn.execute(
+            "ALTER TABLE pending_items ADD COLUMN missing_count"
+            " INTEGER NOT NULL DEFAULT 0"
+        )
+        schema_upgraded = True
+    if "missing_ranges" not in columns:
+        conn.execute(
+            "ALTER TABLE pending_items ADD COLUMN missing_ranges"
+            " TEXT NOT NULL DEFAULT '[]'"
+        )
+        schema_upgraded = True
+    if schema_upgraded:
+        conn.execute("UPDATE runs SET dirty = 1")
     conn.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES('snapshot_seq', '0')"
     )
@@ -296,18 +328,25 @@ def _recompute_dirty(conn: sqlite3.Connection) -> list[str]:
             )
 
         for item in parsed["pending"]:
+            # 大缺口时 parser 返回 missing_lines=None：落库为空数组占位，
+            # 逐行列表绝不落库；紧凑区间与总数是唯一的缺行真相。
+            flat_lines = item["missing_lines"]
             conn.execute(
                 """
                 INSERT INTO pending_items(run_id, start_line, through_line,
-                                          missing_lines, awaiting_terminal,
+                                          missing_lines, missing_count,
+                                          missing_ranges, awaiting_terminal,
                                           reason, frames_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     item["start_line"],
                     item["through_line"],
-                    json.dumps(item["missing_lines"]),
+                    json.dumps(flat_lines if flat_lines is not None else [],
+                               ensure_ascii=False),
+                    item["missing_count"],
+                    json.dumps(item["missing_ranges"], ensure_ascii=False),
                     1 if item["awaiting_terminal"] else 0,
                     item["reason"],
                     json.dumps(item["frames"], ensure_ascii=False),
@@ -392,6 +431,7 @@ def get_snapshot(conn: sqlite3.Connection, run_id: str | None = None) -> dict[st
         pending_rows = conn.execute(
             """
             SELECT run_id, start_line, through_line, missing_lines,
+                   missing_count, missing_ranges,
                    awaiting_terminal, reason, frames_json
               FROM pending_items
             WHERE (? IS NULL OR run_id = ?)
@@ -399,18 +439,7 @@ def get_snapshot(conn: sqlite3.Connection, run_id: str | None = None) -> dict[st
             """,
             (run_id, run_id),
         ).fetchall()
-        pending = [
-            {
-                "run_id": r["run_id"],
-                "start_line": r["start_line"],
-                "through_line": r["through_line"],
-                "missing_lines": json.loads(r["missing_lines"]),
-                "awaiting_terminal": bool(r["awaiting_terminal"]),
-                "reason": r["reason"],
-                "frames": json.loads(r["frames_json"]),
-            }
-            for r in pending_rows
-        ]
+        pending = [_pending_to_dict(r) for r in pending_rows]
         conn.commit()
     except Exception:
         conn.rollback()
@@ -424,6 +453,7 @@ def get_snapshot(conn: sqlite3.Connection, run_id: str | None = None) -> dict[st
             "total_groups": len(groups),
             "total_stacks": sum(g["stack_count"] for g in groups),
             "total_pending": len(pending),
+            "missing_lines_threshold": MISSING_LINES_EXPAND_LIMIT,
         },
         "groups": groups,
         "pending": pending,
@@ -448,3 +478,221 @@ def run_exists(conn: sqlite3.Connection, run_id: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
     ).fetchone() is not None
+
+
+# ---------------------------------------------------------------------------
+# 缺行续查：按行号游标分页列出"缺行连续区间"，不逐行展开大缺口
+# ---------------------------------------------------------------------------
+
+
+class PendingEntryStale(Exception):
+    """旧续查入口对应的待补项已消失或缺行结构已变化。
+
+    携带可直接返回给值班员的结构化提示（含 ``refresh_required=True`` 与
+    重查快照的路径），由路由层转成 HTTP 409。
+    """
+
+    def __init__(self, payload: dict[str, Any]):
+        super().__init__(payload.get("message", "pending entry is stale"))
+        self.payload = payload
+
+
+def missing_ranges_path(run_id: str, start_line: int) -> str:
+    return (
+        "/pending/"
+        f"{quote(str(run_id), safe='')}/{int(start_line)}/missing-ranges"
+    )
+
+
+def snapshot_path_for(run_id: str | None = None) -> str:
+    if run_id is None:
+        return "/snapshot"
+    return f"/snapshot?run_id={quote(str(run_id), safe='')}"
+
+
+def entry_descriptor(run_id: str, start_line: int) -> dict[str, Any]:
+    """快照里给出的续查入口（自描述路径 + 分页约定）。"""
+    path = missing_ranges_path(run_id, start_line)
+    return {
+        "path": path,
+        "url": f"{path}?after_line=0&limit={MISSING_RANGES_PAGE_DEFAULT}",
+        "method": "GET",
+        "cursor_param": "after_line",
+        "limit_param": "limit",
+        "default_limit": MISSING_RANGES_PAGE_DEFAULT,
+        "max_limit": MISSING_RANGES_PAGE_MAX,
+    }
+
+
+def _pending_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """把 pending_items 行转成快照响应字典；大缺口绝不展开 missing_lines。"""
+    count = int(row["missing_count"] or 0)
+    ranges = json.loads(row["missing_ranges"] or "[]")
+    flat = json.loads(row["missing_lines"] or "[]")
+    large_gap = count > MISSING_LINES_EXPAND_LIMIT
+    return {
+        "run_id": row["run_id"],
+        "start_line": row["start_line"],
+        "through_line": row["through_line"],
+        # <=128：逐行列表照常返回（旧契约）；>128：null，改给总数+入口。
+        "missing_lines": None if large_gap else flat,
+        "missing_count": count,
+        "missing_interval_count": len(ranges),
+        "missing_continuation": (
+            entry_descriptor(row["run_id"], row["start_line"])
+            if large_gap
+            else None
+        ),
+        "awaiting_terminal": bool(row["awaiting_terminal"]),
+        "reason": row["reason"],
+        "frames": json.loads(row["frames_json"]),
+    }
+
+
+def _stored_pending_view(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "reason": row["reason"],
+        "awaiting_terminal": bool(row["awaiting_terminal"]),
+        "through_line": row["through_line"],
+        "missing_ranges": json.loads(row["missing_ranges"] or "[]"),
+    }
+
+
+def _compact_current(fresh: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "reason": fresh["reason"],
+        "awaiting_terminal": fresh["awaiting_terminal"],
+        "through_line": fresh["through_line"],
+        "missing_count": fresh["missing_count"],
+        "missing_interval_count": len(fresh["missing_ranges"]),
+        "ranges": fresh["missing_ranges"],
+    }
+
+
+def query_missing_ranges(
+    conn: sqlite3.Connection,
+    run_id: str,
+    start_line: int,
+    after_line: int,
+    limit: int,
+) -> dict[str, Any]:
+    """续查：校验入口时效后，按行号游标分页返回缺行区间。
+
+    与 ``/snapshot`` 不同，这里**不重算、不写库**：在一个只读一致性事务
+    里读取该启动的已收原文与快照留下的 ``pending_items`` 行，并用当前原文
+    重新解析目标候选。补交成功后即使还没人重查 /snapshot，旧入口也能
+    立刻发现"待补项消失 / 缺行有变"并抛出 :class:`PendingEntryStale`。
+
+    全程只访问目标 ``(run_id, start_line)``：其他启动的写入既不在指纹
+    内，也不会改变本页结果。
+    """
+    conn.execute("BEGIN")
+    try:
+        stored = conn.execute(
+            """
+            SELECT reason, through_line, missing_count, missing_ranges,
+                   awaiting_terminal
+              FROM pending_items
+             WHERE run_id = ? AND start_line = ?
+            """,
+            (run_id, start_line),
+        ).fetchone()
+        line_rows = conn.execute(
+            "SELECT line_no, content FROM raw_lines"
+            " WHERE run_id = ? ORDER BY line_no",
+            (run_id,),
+        ).fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    lines = {r["line_no"]: r["content"] for r in line_rows}
+    parsed = parse_lines(lines)
+    fresh = next(
+        (p for p in parsed["pending"] if p["start_line"] == start_line),
+        None,
+    )
+
+    entry = entry_descriptor(run_id, start_line)
+    snap_path = snapshot_path_for(run_id)
+
+    if stored is None or fresh is None or (
+        pending_fingerprint(_stored_pending_view(stored))
+        != pending_fingerprint(fresh)
+    ):
+        if fresh is None:
+            code = "pending_gone"
+            message = (
+                f"启动 {run_id} 起始行 {start_line} 的待补项已消失"
+                "（补交后可能已补齐并成组）。请重新 GET /snapshot"
+                " 获取最新状态与新的续查入口。"
+            )
+            current: dict[str, Any] | None = None
+        elif stored is None:
+            code = "entry_not_in_snapshot"
+            message = (
+                f"启动 {run_id} 起始行 {start_line} 的续查入口不在最近一次"
+                "快照的待补项中，请重新 GET /snapshot 获取有效入口。"
+            )
+            current = _compact_current(fresh)
+        else:
+            code = "missing_changed"
+            message = (
+                f"启动 {run_id} 起始行 {start_line} 的缺行在补交/更正后已变化，"
+                "旧续查入口过期。请重新 GET /snapshot 获取新的总数与续查入口。"
+            )
+            current = _compact_current(fresh)
+        raise PendingEntryStale(
+            {
+                "refresh_required": True,
+                "stale": True,
+                "code": code,
+                "reason": code,
+                "run_id": run_id,
+                "start_line": start_line,
+                "snapshot_path": snap_path,
+                "message": message,
+                "current": current,
+                "entry": entry,
+            }
+        )
+
+    ranges = fresh["missing_ranges"]
+    # 游标按行号：取结束行在游标之后的区间；用上一页最后一个区间的
+    # end_line 作为 next_after_line 即可严格翻页，对手工传入的游标也稳健
+    # （跨过游标的区间会整段返回，符合"列出区间起止行"的语义）。
+    remaining = [r for r in ranges if r["end_line"] > after_line]
+    page_ranges = remaining[:limit]
+    has_more = len(remaining) > limit
+    next_after_line = page_ranges[-1]["end_line"] if has_more else None
+
+    return {
+        "run_id": run_id,
+        "start_line": start_line,
+        "reason": fresh["reason"],
+        "awaiting_terminal": fresh["awaiting_terminal"],
+        "missing_count": fresh["missing_count"],
+        "missing_interval_count": len(ranges),
+        "page": {
+            "after_line": after_line,
+            "limit": limit,
+            "returned_intervals": len(page_ranges),
+            "has_more": has_more,
+            "next_after_line": next_after_line,
+        },
+        "ranges": [
+            {
+                "start_line": r["start_line"],
+                "end_line": r["end_line"],
+                "missing_line_count": r["end_line"] - r["start_line"] + 1,
+            }
+            for r in page_ranges
+        ],
+        "entry": entry,
+        "snapshot_path": snap_path,
+        "hint": (
+            "缺行已归并为连续区间，按区间起止行向采集端申请补传即可；"
+            "本接口与 /snapshot 都不逐行展开大缺口。"
+        ),
+    }
